@@ -1,0 +1,6 @@
+{
+  "name": "Veloce Chiron",
+  "description": "Horizontal arcade racing game featuring a photorealistic PBR Bugatti hypercar, glossy wet asphalt road, tactile Android controls, and extreme high-speed acceleration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
