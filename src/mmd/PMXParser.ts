@@ -9,6 +9,7 @@ import {
 } from '../types';
 import { createMMDShaderMaterial, JiggleShaderUniforms } from './ShaderLibrary';
 import { classifyPartCategory, translateMMDName } from './AutoTranslator';
+import { isClothFlutterMaterialName } from './VRMLoader';
 
 const utf16Decoder = new TextDecoder('utf-16le', { fatal: false });
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
@@ -287,41 +288,63 @@ function parsePMX(
 
     if (weightType === 0) {
       // BDEF1
-      b0 = Math.max(0, r.readIndex(boneIndexSize, true));
+      const raw0 = r.readIndex(boneIndexSize, true);
+      b0 = raw0 >= 0 ? raw0 : 0;
     } else if (weightType === 1) {
       // BDEF2
-      b0 = Math.max(0, r.readIndex(boneIndexSize, true));
-      b1 = Math.max(0, r.readIndex(boneIndexSize, true));
-      w0 = r.readFloat32();
-      w1 = 1 - w0;
+      const raw0 = r.readIndex(boneIndexSize, true);
+      const raw1 = r.readIndex(boneIndexSize, true);
+      const rawW0 = r.readFloat32();
+      b0 = raw0 >= 0 ? raw0 : 0;
+      b1 = raw1 >= 0 ? raw1 : 0;
+      w0 = raw0 >= 0 && Number.isFinite(rawW0) ? Math.max(0, rawW0) : 0;
+      w1 = raw1 >= 0 && Number.isFinite(rawW0) ? Math.max(0, 1 - rawW0) : 0;
     } else if (weightType === 2 || weightType === 4) {
       // BDEF4 / QDEF
-      b0 = Math.max(0, r.readIndex(boneIndexSize, true));
-      b1 = Math.max(0, r.readIndex(boneIndexSize, true));
-      b2 = Math.max(0, r.readIndex(boneIndexSize, true));
-      b3 = Math.max(0, r.readIndex(boneIndexSize, true));
-      w0 = r.readFloat32();
-      w1 = r.readFloat32();
-      w2 = r.readFloat32();
-      w3 = r.readFloat32();
+      const raw0 = r.readIndex(boneIndexSize, true);
+      const raw1 = r.readIndex(boneIndexSize, true);
+      const raw2 = r.readIndex(boneIndexSize, true);
+      const raw3 = r.readIndex(boneIndexSize, true);
+      const rw0 = r.readFloat32();
+      const rw1 = r.readFloat32();
+      const rw2 = r.readFloat32();
+      const rw3 = r.readFloat32();
+      b0 = raw0 >= 0 ? raw0 : 0;
+      b1 = raw1 >= 0 ? raw1 : 0;
+      b2 = raw2 >= 0 ? raw2 : 0;
+      b3 = raw3 >= 0 ? raw3 : 0;
+      w0 = raw0 >= 0 && Number.isFinite(rw0) ? Math.max(0, rw0) : 0;
+      w1 = raw1 >= 0 && Number.isFinite(rw1) ? Math.max(0, rw1) : 0;
+      w2 = raw2 >= 0 && Number.isFinite(rw2) ? Math.max(0, rw2) : 0;
+      w3 = raw3 >= 0 && Number.isFinite(rw3) ? Math.max(0, rw3) : 0;
     } else if (weightType === 3) {
       // SDEF
-      b0 = Math.max(0, r.readIndex(boneIndexSize, true));
-      b1 = Math.max(0, r.readIndex(boneIndexSize, true));
-      w0 = r.readFloat32();
-      w1 = 1 - w0;
+      const raw0 = r.readIndex(boneIndexSize, true);
+      const raw1 = r.readIndex(boneIndexSize, true);
+      const rawW0 = r.readFloat32();
+      b0 = raw0 >= 0 ? raw0 : 0;
+      b1 = raw1 >= 0 ? raw1 : 0;
+      w0 = raw0 >= 0 && Number.isFinite(rawW0) ? Math.max(0, rawW0) : 0;
+      w1 = raw1 >= 0 && Number.isFinite(rawW0) ? Math.max(0, 1 - rawW0) : 0;
       r.offset += 36; // C, R0, R1 vec3s
     }
 
-    const wSum = w0 + w1 + w2 + w3 || 1;
+    const wSum = w0 + w1 + w2 + w3;
     skinIndices[i * 4] = b0;
     skinIndices[i * 4 + 1] = b1;
     skinIndices[i * 4 + 2] = b2;
     skinIndices[i * 4 + 3] = b3;
-    skinWeights[i * 4] = w0 / wSum;
-    skinWeights[i * 4 + 1] = w1 / wSum;
-    skinWeights[i * 4 + 2] = w2 / wSum;
-    skinWeights[i * 4 + 3] = w3 / wSum;
+    if (wSum > 1e-6) {
+      skinWeights[i * 4] = w0 / wSum;
+      skinWeights[i * 4 + 1] = w1 / wSum;
+      skinWeights[i * 4 + 2] = w2 / wSum;
+      skinWeights[i * 4 + 3] = w3 / wSum;
+    } else {
+      skinWeights[i * 4] = 1;
+      skinWeights[i * 4 + 1] = 0;
+      skinWeights[i * 4 + 2] = 0;
+      skinWeights[i * 4 + 3] = 0;
+    }
 
     r.readFloat32(); // edge scale
   }
@@ -402,6 +425,9 @@ function parsePMX(
       0.08,
       uniforms
     );
+    if (da < 0.85) {
+      mat.depthWrite = false;
+    }
 
     const rawMatName = matNameJp || matNameEn || texPath.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '') || `Part ${m + 1}`;
     const englishMatName =
@@ -409,13 +435,21 @@ function parsePMX(
         ? matNameEn.trim()
         : translateMMDName(rawMatName, 'Outfit Part', m + 1);
 
+    const category = classifyPartCategory(rawMatName, englishMatName);
+    if (category === 'clothing') {
+      mat.userData.isCloth = true;
+    }
+    if (isClothFlutterMaterialName(rawMatName, englishMatName)) {
+      mat.userData.isClothFlutter = true;
+    }
+
     modelParts.push({
       id: `part_${m}`,
       materialIndex: m,
       meshIndex: 0,
       rawName: rawMatName,
       name: englishMatName,
-      category: classifyPartCategory(rawMatName, englishMatName),
+      category,
       visible: true,
     });
 
@@ -441,6 +475,7 @@ function parsePMX(
   const bones: THREE.Bone[] = [];
   const worldPositions: THREE.Vector3[] = [];
   const parentIndices: number[] = [];
+  const boneLayers: number[] = [];
   const movableBones = new Set<THREE.Bone>();
   const grants: PMXGrantData[] = [];
   const rawIKs: PMXIKData[] = [];
@@ -452,16 +487,17 @@ function parsePMX(
     const py = r.readFloat32() * MMD_SCALE;
     const pz = -r.readFloat32() * MMD_SCALE;
     const parentIdx = r.readIndex(boneIndexSize, true);
-    r.readInt32(); // layer
+    const layer = r.readInt32();
     const flags = r.readUint16();
 
     // Tail bone / offset
     if ((flags & 0x0001) !== 0) r.readIndex(boneIndexSize, true);
     else r.offset += 12;
 
-    // Grant / Append parent (rotation 0x0100 and/or translation 0x0200)
+    // Grant / Append parent (rotation 0x0100 and/or translation 0x0200, local grant 0x0080)
     const grantRotation = (flags & 0x0100) !== 0;
     const grantTranslation = (flags & 0x0200) !== 0;
+    const localGrant = (flags & 0x0080) !== 0;
     if (grantRotation || grantTranslation) {
       const grantParentIdx = r.readIndex(boneIndexSize, true);
       const grantRatio = r.readFloat32();
@@ -472,6 +508,8 @@ function parsePMX(
           ratio: grantRatio,
           grantRotation,
           grantTranslation,
+          localGrant,
+          layer,
         });
       }
     }
@@ -498,10 +536,24 @@ function parsePMX(
           const maxX = r.readFloat32();
           const maxY = r.readFloat32();
           const maxZ = r.readFloat32();
+          const rotMin = new THREE.Vector3(-maxX, -maxY, minZ);
+          const rotMax = new THREE.Vector3(-minX, -minY, maxZ);
+
+          // Single-axis hinge links (especially knees 左ひざ/右ひざ) must project onto their hinge axis
+          // before Euler clamping, otherwise XYZ Euler gimbal wrap flips knees sideways/backward.
+          let limitation: THREE.Vector3 | undefined;
+          const xSpan = Math.abs(rotMax.x - rotMin.x);
+          const ySpan = Math.abs(rotMax.y - rotMin.y) + Math.abs(rotMin.y) + Math.abs(rotMax.y);
+          const zSpan = Math.abs(rotMax.z - rotMin.z) + Math.abs(rotMin.z) + Math.abs(rotMax.z);
+          if (xSpan > 1e-4 && ySpan < 1e-4 && zSpan < 1e-4) {
+            limitation = new THREE.Vector3(1, 0, 0);
+          }
+
           links.push({
             index: linkIdx,
-            rotationMin: new THREE.Vector3(-maxX, -maxY, minZ),
-            rotationMax: new THREE.Vector3(-minX, -minY, maxZ),
+            limitation,
+            rotationMin: rotMin,
+            rotationMax: rotMax,
           });
         } else {
           links.push({ index: linkIdx });
@@ -525,6 +577,7 @@ function parsePMX(
     bones.push(bone);
     worldPositions.push(new THREE.Vector3(px, py, pz));
     parentIndices.push(parentIdx);
+    boneLayers.push(layer);
   }
 
   // Find standard anatomical parent bones for re-parenting detached/orphaned physics bones
@@ -578,8 +631,8 @@ function parsePMX(
     }
   }
 
-  // Filter out redundant grant rotation from the re-parented target to avoid double-rotating
-  const validatedGrants = grants.filter((g) => {
+  // Filter out redundant grant rotation from the re-parented target & topologically sort chained grants
+  const filteredGrants = grants.filter((g) => {
     if (reparentedBones.has(g.boneIndex)) {
       const p = g.parentIndex;
       if (
@@ -594,6 +647,28 @@ function parsePMX(
     return true;
   });
 
+  // Topological sort (parent grant before child grant, breaking ties by deformation layer & bone index)
+  const grantByBone = new Map<number, PMXGrantData>();
+  for (const g of filteredGrants) grantByBone.set(g.boneIndex, g);
+  const visitedGrant = new Set<number>();
+  const visitingGrant = new Set<number>();
+  const validatedGrants: PMXGrantData[] = [];
+
+  const visitGrant = (g: PMXGrantData) => {
+    if (visitedGrant.has(g.boneIndex) || visitingGrant.has(g.boneIndex)) return;
+    visitingGrant.add(g.boneIndex);
+    const parentGrant = grantByBone.get(g.parentIndex);
+    if (parentGrant) visitGrant(parentGrant);
+    visitingGrant.delete(g.boneIndex);
+    visitedGrant.add(g.boneIndex);
+    validatedGrants.push(g);
+  };
+
+  filteredGrants
+    .slice()
+    .sort((a, b) => (a.layer ?? 0) - (b.layer ?? 0) || a.boneIndex - b.boneIndex)
+    .forEach(visitGrant);
+
   // Build Bone Hierarchy using local relative positions
   const rootBones: THREE.Bone[] = [];
   for (let b = 0; b < boneCount; b++) {
@@ -607,28 +682,33 @@ function parsePMX(
     }
   }
 
-  // Validate IK parent chains so CCDIKSolver never fails on malformed external PMXs
+  // Validate IK ancestor chains (supports intermediate helper/twist/D-bones in legs/arms)
   const iks: PMXIKData[] = rawIKs.filter((ik) => {
     if (ik.target < 0 || ik.target >= boneCount || ik.effector < 0 || ik.effector >= boneCount) {
       return false;
     }
     if (ik.links.length === 0) return false;
-    let current = bones[ik.effector];
+    let current: THREE.Object3D | null = bones[ik.effector];
     for (const link of ik.links) {
       if (link.index < 0 || link.index >= boneCount) return false;
       const linkBone = bones[link.index];
-      if (current.parent !== linkBone) return false;
+      let cursor: THREE.Object3D | null = current ? current.parent : null;
+      while (cursor && cursor !== linkBone) {
+        cursor = cursor.parent;
+      }
+      if (cursor !== linkBone) return false;
       current = linkBone;
     }
     return true;
   });
 
-  // 6. Morphs (Vertex morphs -> Three.js morphTargets)
+  // 6. Morphs (Vertex morphs -> Three.js morphTargets, prioritizing blink/eye/mouth/smile morphs)
   const morphNames: string[] = [];
+  const morphDict: Record<string, number> = {};
+  const morphPosArrays: Float32Array[] = [];
   if (r.offset + 4 <= buffer.byteLength) {
     const morphCount = r.readInt32();
-    const morphPosArrays: Float32Array[] = [];
-    const morphDict: Record<string, number> = {};
+    const rawVertexMorphs: { label: string; arr: Float32Array; priority: number }[] = [];
 
     for (let m = 0; m < morphCount && r.offset < buffer.byteLength; m++) {
       const mNameJp = r.readPMXText(encoding);
@@ -652,11 +732,8 @@ function parsePMX(
           }
         }
         const label = mNameJp || mNameEn || `Morph_${m}`;
-        if (morphPosArrays.length < 24) {
-          morphDict[label] = morphPosArrays.length;
-          morphPosArrays.push(arr);
-          morphNames.push(label);
-        }
+        const isPriority = /まばたき|blink|ウィンク|wink|笑い|にこり|あ|い|う|え|お|smile|eye/i.test(label) ? 0 : 1;
+        rawVertexMorphs.push({ label, arr, priority: isPriority });
       } else if (morphType === 0) {
         r.offset += offsetCount * (morphIndexSize + 4);
       } else if (morphType === 2) {
@@ -668,10 +745,23 @@ function parsePMX(
       }
     }
 
+    // Keep priority eye/blink/smile morphs first so models with 50+ morphs never lose 'まばたき'
+    rawVertexMorphs.sort((a, b) => a.priority - b.priority);
+    const chosen = rawVertexMorphs.slice(0, 48);
+    for (let i = 0; i < chosen.length; i++) {
+      const item = chosen[i];
+      if (morphDict[item.label] !== undefined) continue;
+      morphDict[item.label] = morphPosArrays.length;
+      morphPosArrays.push(item.arr);
+      morphNames.push(item.label);
+    }
+
     if (morphPosArrays.length > 0) {
-      geometry.morphAttributes.position = morphPosArrays.map(
-        (arr) => new THREE.BufferAttribute(arr, 3)
-      );
+      geometry.morphAttributes.position = morphPosArrays.map((arr, idx) => {
+        const attr = new THREE.BufferAttribute(arr, 3);
+        attr.name = morphNames[idx];
+        return attr;
+      });
     }
   }
 
@@ -680,8 +770,12 @@ function parsePMX(
 
   const skinnedMesh = new THREE.SkinnedMesh(geometry, materials);
   skinnedMesh.castShadow = true;
-  skinnedMesh.receiveShadow = true;
+  skinnedMesh.receiveShadow = false;
   skinnedMesh.frustumCulled = false;
+  if (morphPosArrays.length > 0) {
+    skinnedMesh.morphTargetDictionary = morphDict;
+    skinnedMesh.morphTargetInfluences = new Array(morphPosArrays.length).fill(0);
+  }
 
   const root = new THREE.Group();
   root.name = modelNameEn || modelNameJp || fileName;
@@ -817,16 +911,26 @@ function parsePMD(
       0.08,
       uniforms
     );
+    if (da < 0.85) {
+      mat.depthWrite = false;
+    }
 
     const rawMatName = texFile.replace(/\.[^.]+$/, '') || `Part ${m + 1}`;
     const englishMatName = translateMMDName(rawMatName, 'Outfit Part', m + 1);
+    const category = classifyPartCategory(rawMatName, englishMatName);
+    if (category === 'clothing') {
+      mat.userData.isCloth = true;
+    }
+    if (isClothFlutterMaterialName(rawMatName, englishMatName)) {
+      mat.userData.isClothFlutter = true;
+    }
     modelParts.push({
       id: `part_${m}`,
       materialIndex: m,
       meshIndex: 0,
       rawName: rawMatName,
       name: englishMatName,
-      category: classifyPartCategory(rawMatName, englishMatName),
+      category,
       visible: true,
     });
 
@@ -938,7 +1042,7 @@ function parsePMD(
 
   const skinnedMesh = new THREE.SkinnedMesh(geometry, materials);
   skinnedMesh.castShadow = true;
-  skinnedMesh.receiveShadow = true;
+  skinnedMesh.receiveShadow = false;
   skinnedMesh.frustumCulled = false;
 
   const root = new THREE.Group();
@@ -1012,66 +1116,120 @@ function buildPart(
   return { g, matIndex, sIdx, sWgt };
 }
 
-function createAnimeFaceTexture(): THREE.CanvasTexture {
+function createAnimeFaceTexture(): {
+  tex: THREE.CanvasTexture;
+  redraw: (blink: number, gazeX: number, gazeY: number) => void;
+} {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
   canvas.height = 256;
   const ctx = canvas.getContext('2d')!;
-  ctx.fillStyle = '#ffe2d1';
-  ctx.fillRect(0, 0, 256, 256);
-
-  // Soft cheek blush
-  const blushGradL = ctx.createRadialGradient(84, 152, 2, 84, 152, 22);
-  blushGradL.addColorStop(0, 'rgba(244, 114, 130, 0.45)');
-  blushGradL.addColorStop(1, 'rgba(244, 114, 130, 0)');
-  ctx.fillStyle = blushGradL;
-  ctx.fillRect(54, 128, 60, 48);
-
-  const blushGradR = ctx.createRadialGradient(172, 152, 2, 172, 152, 22);
-  blushGradR.addColorStop(0, 'rgba(244, 114, 130, 0.45)');
-  blushGradR.addColorStop(1, 'rgba(244, 114, 130, 0)');
-  ctx.fillStyle = blushGradR;
-  ctx.fillRect(142, 128, 60, 48);
-
-  // Anime eyes (cyan-indigo iris + specular highlight)
-  for (const cx of [90, 166]) {
-    ctx.fillStyle = '#181a28';
-    ctx.beginPath();
-    ctx.ellipse(cx, 126, 15, 19, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    const iris = ctx.createLinearGradient(cx, 110, cx, 144);
-    iris.addColorStop(0, '#0ea5e9');
-    iris.addColorStop(1, '#22d3ee');
-    ctx.fillStyle = iris;
-    ctx.beginPath();
-    ctx.ellipse(cx, 128, 11, 14, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = '#090b12';
-    ctx.beginPath();
-    ctx.arc(cx, 129, 5, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(cx - 4, 121, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(cx + 4, 135, 2, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Soft mouth
-  ctx.strokeStyle = '#d97777';
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.arc(128, 166, 7, 0.15 * Math.PI, 0.85 * Math.PI);
-  ctx.stroke();
-
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
+
+  let lastBlink = -1;
+  let lastGazeX = 99;
+  let lastGazeY = 99;
+
+  const redraw = (blinkRaw: number, gazeXRaw: number, gazeYRaw: number) => {
+    const blink = Math.max(0, Math.min(1, blinkRaw));
+    const gazeX = Math.max(-1, Math.min(1, gazeXRaw));
+    const gazeY = Math.max(-1, Math.min(1, gazeYRaw));
+    if (
+      Math.abs(blink - lastBlink) < 0.02 &&
+      Math.abs(gazeX - lastGazeX) < 0.02 &&
+      Math.abs(gazeY - lastGazeY) < 0.02
+    ) {
+      return;
+    }
+    lastBlink = blink;
+    lastGazeX = gazeX;
+    lastGazeY = gazeY;
+
+    ctx.fillStyle = '#ffe2d1';
+    ctx.fillRect(0, 0, 256, 256);
+
+    // Soft cheek blush
+    const blushGradL = ctx.createRadialGradient(84, 152, 2, 84, 152, 22);
+    blushGradL.addColorStop(0, 'rgba(244, 114, 130, 0.45)');
+    blushGradL.addColorStop(1, 'rgba(244, 114, 130, 0)');
+    ctx.fillStyle = blushGradL;
+    ctx.fillRect(54, 128, 60, 48);
+
+    const blushGradR = ctx.createRadialGradient(172, 152, 2, 172, 152, 22);
+    blushGradR.addColorStop(0, 'rgba(244, 114, 130, 0.45)');
+    blushGradR.addColorStop(1, 'rgba(244, 114, 130, 0)');
+    ctx.fillStyle = blushGradR;
+    ctx.fillRect(142, 128, 60, 48);
+
+    // Eye whites + moving iris/pupil + smooth blinking eyelid
+    const dx = -gazeX * 5.2;
+    const dy = -gazeY * 4.0;
+    const openScale = Math.max(0.06, 1 - blink * 0.94);
+
+    for (const cx of [90, 166]) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(cx, 126 + blink * 4.5, 16, 19 * openScale, 0, 0, Math.PI * 2);
+      ctx.clip();
+
+      // Sclera & dark lash frame
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(cx - 18, 105, 36, 44);
+
+      // Iris shifted toward camera gaze
+      const ix = cx + dx;
+      const iy = 128 + dy;
+      ctx.fillStyle = '#181a28';
+      ctx.beginPath();
+      ctx.ellipse(ix, iy - 1, 13, 17, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const iris = ctx.createLinearGradient(ix, iy - 16, ix, iy + 16);
+      iris.addColorStop(0, '#0ea5e9');
+      iris.addColorStop(1, '#22d3ee');
+      ctx.fillStyle = iris;
+      ctx.beginPath();
+      ctx.ellipse(ix, iy, 10.5, 13.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#090b12';
+      ctx.beginPath();
+      ctx.arc(ix, iy + 1, 4.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(ix - 3.8, iy - 6.5, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(ix + 3.8, iy + 6, 1.9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Upper eyelash arc (drops smoothly on blink)
+      const lidY = 109 + blink * 22;
+      ctx.strokeStyle = '#181a28';
+      ctx.lineWidth = 3.2 + blink * 1.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(cx - 16, lidY + (1 - blink) * 7);
+      ctx.quadraticCurveTo(cx, lidY - (1 - blink * 1.55) * 6, cx + 16, lidY + (1 - blink) * 7);
+      ctx.stroke();
+    }
+
+    // Soft mouth
+    ctx.strokeStyle = '#d97777';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(128, 166, 7, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+
+    tex.needsUpdate = true;
+  };
+
+  redraw(0, 0, 0);
+  return { tex, redraw };
 }
 
 // Built-In Studio MMD Character with dedicated Breast L/R & Glute/Ass L/R bones + sculpted silhouette
@@ -1139,6 +1297,7 @@ export function createStudioMMDCharacter(
       links: [
         {
           index: 18, // 左ひざ
+          limitation: new THREE.Vector3(1, 0, 0),
           rotationMin: new THREE.Vector3(0.01, 0, 0),
           rotationMax: new THREE.Vector3(2.7, 0, 0),
         },
@@ -1153,6 +1312,7 @@ export function createStudioMMDCharacter(
       links: [
         {
           index: 21, // 右ひざ
+          limitation: new THREE.Vector3(1, 0, 0),
           rotationMin: new THREE.Vector3(0.01, 0, 0),
           rotationMax: new THREE.Vector3(2.7, 0, 0),
         },
@@ -1162,7 +1322,7 @@ export function createStudioMMDCharacter(
   ];
 
   // Materials: 0 Body Skin, 1 Shirt / Top, 2 Skirt, 3 Hair, 4 Face, 5 Boots
-  const faceTex = createAnimeFaceTexture();
+  const { tex: faceTex, redraw: redrawFace } = createAnimeFaceTexture();
   const skinCol = new THREE.Color('#ffe0cf');
   const shirtCol = new THREE.Color(isAria ? '#1e2436' : '#0f172a');
   const skirtCol = new THREE.Color(isAria ? '#f43f5e' : '#06b6d4');
@@ -1170,20 +1330,20 @@ export function createStudioMMDCharacter(
   const trimCol = new THREE.Color('#0f111a');
 
   const shirtMat = createMMDShaderMaterial(shirtCol, null, false, 1, 0, THREE.DoubleSide, 0.45, 0.15, uniforms);
-  shirtMat.polygonOffset = true;
-  shirtMat.polygonOffsetFactor = -1;
-  shirtMat.polygonOffsetUnits = -1;
+  shirtMat.userData.isCloth = true;
 
   const skirtMat = createMMDShaderMaterial(skirtCol, null, false, 1, 0, THREE.DoubleSide, 0.32, 0.35, uniforms);
-  skirtMat.polygonOffset = true;
-  skirtMat.polygonOffsetFactor = -1;
-  skirtMat.polygonOffsetUnits = -1;
+  skirtMat.userData.isCloth = true;
+  skirtMat.userData.isClothFlutter = true;
+
+  const hairMat = createMMDShaderMaterial(hairCol, null, false, 1, 0, THREE.DoubleSide, 0.38, 0.1, uniforms);
+  hairMat.userData.isClothFlutter = true;
 
   const mats: THREE.Material[] = [
     createMMDShaderMaterial(skinCol, null, false, 1, 0, THREE.FrontSide, 0.65, 0.02, uniforms),
     shirtMat,
     skirtMat,
-    createMMDShaderMaterial(hairCol, null, false, 1, 0, THREE.DoubleSide, 0.38, 0.1, uniforms),
+    hairMat,
     createMMDShaderMaterial(new THREE.Color(1, 1, 1), faceTex, false, 1, 0, THREE.FrontSide, 0.68, 0.0, uniforms),
     createMMDShaderMaterial(trimCol, null, false, 1, 0, THREE.FrontSide, 0.25, 0.4, uniforms),
   ];
@@ -1290,7 +1450,7 @@ export function createStudioMMDCharacter(
 
   const mesh = new THREE.SkinnedMesh(mergedGeo, mats);
   mesh.castShadow = true;
-  mesh.receiveShadow = true;
+  mesh.receiveShadow = false;
   mesh.frustumCulled = false;
 
   mesh.add(bones[0]);
@@ -1298,6 +1458,7 @@ export function createStudioMMDCharacter(
 
   const root = new THREE.Group();
   root.name = isAria ? 'Aria (Studio Idol)' : 'Luna (Cyber Rig)';
+  root.userData.updateProceduralFace = redrawFace;
   root.add(mesh);
 
   const modelParts: ModelPartInfo[] = [

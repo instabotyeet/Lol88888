@@ -15,6 +15,9 @@ class AudioSyncManager {
   private grooveTimer: number | null = null;
   private grooveStep = 0;
 
+  private analyser: AnalyserNode | null = null;
+  private freqData: Uint8Array<ArrayBuffer> | null = null;
+
   private ensureContext() {
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -26,10 +29,42 @@ class AudioSyncManager {
       if (this.recordDest) {
         this.gainNode.connect(this.recordDest);
       }
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 128;
+      this.analyser.smoothingTimeConstant = 0.78;
+      this.gainNode.connect(this.analyser);
+      this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
     }
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
+  }
+
+  getAudioEnergy(): { bass: number; mid: number; treble: number; beat: boolean } {
+    if (!this.analyser || !this.freqData) {
+      if (this.grooveTimer !== null) {
+        const beatNow = this.grooveStep % 2 === 0;
+        return { bass: beatNow ? 0.88 : 0.42, mid: 0.5, treble: 0.4, beat: beatNow };
+      }
+      return { bass: 0, mid: 0, treble: 0, beat: false };
+    }
+    this.analyser.getByteFrequencyData(this.freqData);
+    let bassSum = 0;
+    const bCount = Math.min(6, this.freqData.length);
+    for (let i = 0; i < bCount; i++) bassSum += this.freqData[i];
+    const bass = bassSum / (bCount * 255);
+
+    let midSum = 0;
+    const mCount = Math.min(18, this.freqData.length);
+    for (let i = bCount; i < mCount; i++) midSum += this.freqData[i];
+    const mid = midSum / (Math.max(1, mCount - bCount) * 255);
+
+    let trebleSum = 0;
+    for (let i = mCount; i < this.freqData.length; i++) trebleSum += this.freqData[i];
+    const treble = trebleSum / (Math.max(1, this.freqData.length - mCount) * 255);
+
+    const isBeat = bass > 0.52;
+    return { bass, mid, treble, beat: isBeat };
   }
 
   async loadAudioFile(buffer: ArrayBuffer, name: string, mimeType = 'audio/mpeg'): Promise<ImportedAudioTrack> {

@@ -476,6 +476,13 @@ export function classifyPartCategory(
   if (/face|eye|iris|brow|mouth|teeth|tongue|lash|blush|sclera|顔|脸|目|瞳|眉|口|歯|舌|睫毛/.test(combined)) {
     return 'face';
   }
+  if (
+    /bra|bikini|lingerie|underwear|panties|briefs|shorts|skirt|shirt|blouse|corset|camisole|leotard|swimsuit|bodysuit|uniform|dress|jacket|coat|hoodie|sweater|vest|stocking|tights|socks|shoes|boots|top\b|ブラ|下着|水着|ビキニ|胸当て|胸罩|内衣|泳衣|スカート|シャツ|ドレス|服|衣装|裙|上衣/.test(
+      combined
+    )
+  ) {
+    return 'clothing';
+  }
   if (/skin|body|肌|皮膚|皮肤|素体|身体|ボディ/.test(combined)) return 'body';
   if (/ribbon|tie|choker|necklace|glasses|hat|wing|tail|accessory|trim|ear|蝴蝶结|领带|项圈|眼镜|帽子|饰品|装饰|リボン|眼鏡/.test(combined)) {
     return 'accessory';

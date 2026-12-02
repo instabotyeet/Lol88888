@@ -6,12 +6,14 @@ import {
   BuiltinMotionPreset,
   CachedAssetEntry,
   CameraPreset,
+  CameraStudioConfig,
   CameraViewMode,
   DockTab,
   ImportedAudioTrack,
   JellyPhysicsConfig,
   LoadedMMDModel,
   ModelPartInfo,
+  MotionAnalysisReport,
   ParsedVMD,
   SavedModelState,
   SceneCharacterSummary,
@@ -19,9 +21,10 @@ import {
   ShaderParams,
   StageBackdrop,
   TapJiggleZone,
+  TriLightingConfig,
   VideoExportQuality,
 } from './types';
-import { MMDStageEngine } from './mmd/MMDStageEngine';
+import { MMDStageEngine, TRI_LIGHTING_PRESETS } from './mmd/MMDStageEngine';
 import {
   createDefaultShaderSettingsMap,
   DEFAULT_BODY_PROPORTIONS,
@@ -40,15 +43,29 @@ import {
   saveModelChanges,
 } from './mmd/AssetCache';
 import { createBuiltinDanceVMD, parseVMD } from './mmd/VMDParser';
+import { parseVPD } from './mmd/VPDParser';
 import { audioSyncManager } from './mmd/AudioSyncManager';
 import { downloadFreeWebToAPKBundle, downloadFullSourceZip } from './mmd/ZipExporter';
 import { isShirtPartName, isSkirtPartName } from './mmd/AutoTranslator';
+import { STAGE_PRESETS } from './components/dock/ShadersTab';
+
+function formatTime(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+const EMPTY_BONE_OFFSET: BonePoseOffset = { rx: 0, ry: 0, rz: 0 };
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<MMDStageEngine | null>(null);
   const stopRecordingRef = useRef<(() => void) | null>(null);
   const fpsTextRef = useRef<HTMLSpanElement>(null);
+  const timeTextRef = useRef<HTMLSpanElement>(null);
+  const durationTextRef = useRef<HTMLSpanElement>(null);
+  const timeRangeRef = useRef<HTMLInputElement>(null);
   const timelineVisibleRef = useRef(true);
 
   const [zenMode, setZenMode] = useState(false);
@@ -60,11 +77,15 @@ export default function App() {
 
   // Playback & Camera state
   const [isPlaying, setIsPlaying] = useState(true);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(8);
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0);
   const [cameraMode, setCameraMode] = useState<CameraViewMode>('free360');
   const [autoOrbit360, setAutoOrbit360] = useState(false);
+  const [cameraStudio, setCameraStudio] = useState<CameraStudioConfig>({
+    alwaysCenter: true,
+    followTarget: 'body',
+    shakePreset: 'off',
+    shakeIntensity: 1.0,
+  });
 
   // Multi-Model Cast & Motion state
   const [model, setModel] = useState<LoadedMMDModel | null>(null);
@@ -92,15 +113,32 @@ export default function App() {
     parts: { ...DEFAULT_JELLY_CONFIG.parts },
   }));
 
+  // Motion Studio
+  const [showClipMarkers, setShowClipMarkers] = useState(false);
+  const [isScanningMotion, setIsScanningMotion] = useState(false);
+  const [motionScanProgress, setMotionScanProgress] = useState(0);
+  const [motionReport, setMotionReport] = useState<MotionAnalysisReport | null>(null);
+
+  useEffect(() => {
+    setMotionReport(null);
+  }, [activeCharacterId, activeVMD]);
+
   // Shaders (each with independent settings) & Stage
   const [shaderId, setShaderId] = useState<ShaderId>('dlss5');
   const [shaderSettings, setShaderSettings] = useState<Record<ShaderId, ShaderParams>>(() =>
     createDefaultShaderSettingsMap()
   );
-  const [backdrop, setBackdrop] = useState<StageBackdrop>('obsidian');
+  const [backdrop, setBackdrop] = useState<StageBackdrop>('vanilla_normal');
+  const [stageNeonColor, setStageNeonColor] = useState<string>('#ff2e74');
+  const [stageFloorFog, setStageFloorFog] = useState<boolean>(true);
+  const [triLighting, setTriLighting] = useState<TriLightingConfig>(() => ({
+    ...TRI_LIGHTING_PRESETS.studio_neutral,
+  }));
 
   // Bone & Morph Editor
   const [showSkeleton, setShowSkeleton] = useState(false);
+  const [eyeTracking, setEyeTracking] = useState(true);
+  const [autoBlink, setAutoBlink] = useState(true);
   const [selectedBone, setSelectedBone] = useState('腰');
   const [boneOffsets, setBoneOffsets] = useState<Record<string, BonePoseOffset>>({});
   const [morphValues, setMorphValues] = useState<Record<string, number>>({});
@@ -112,9 +150,21 @@ export default function App() {
   const [transparentSnapshot, setTransparentSnapshot] = useState(false);
   const [exportStatus, setExportStatus] = useState('');
 
+  const syncTimelineDOM = useCallback((t: number, d: number) => {
+    if (timeTextRef.current) timeTextRef.current.textContent = formatTime(t);
+    if (durationTextRef.current) durationTextRef.current.textContent = formatTime(d);
+    if (timeRangeRef.current) {
+      timeRangeRef.current.max = String(Math.max(0.1, d));
+      timeRangeRef.current.value = String(Math.min(t, d));
+    }
+  }, []);
+
   useEffect(() => {
     timelineVisibleRef.current = !zenMode && !dockCollapsed;
-  }, [zenMode, dockCollapsed]);
+    if (!zenMode && engineRef.current) {
+      syncTimelineDOM(engineRef.current.currentTime, engineRef.current.activeVMD?.duration || 8.0);
+    }
+  }, [zenMode, dockCollapsed, syncTimelineDOM]);
 
   const refreshCachedLibrary = useCallback(async () => {
     const items = await listCachedAssets();
@@ -172,8 +222,15 @@ export default function App() {
       engine.setShader(safeId, mergedParams);
     }
     if (saved.backdrop) {
-      setBackdrop(saved.backdrop);
-      engine.setBackdrop(saved.backdrop);
+      const normalized = engine.normalizeBackdrop(saved.backdrop);
+      if (normalized !== 'nothing_at_all') {
+        setBackdrop(normalized);
+        engine.setBackdrop(normalized, saved.stageNeonColor);
+      }
+    }
+    if (saved.stageNeonColor) {
+      setStageNeonColor(saved.stageNeonColor);
+      engine.setStageNeonColor(saved.stageNeonColor);
     }
     if (saved.jellyConfig) {
       const merged: JellyPhysicsConfig = {
@@ -193,8 +250,7 @@ export default function App() {
     const engine = new MMDStageEngine(canvasMountRef.current, {
       onTimeUpdate: (t, d) => {
         if (!timelineVisibleRef.current) return;
-        setCurrentTime(t);
-        setDuration(d);
+        syncTimelineDOM(t, d);
       },
       onFpsUpdate: (measured) => {
         if (fpsTextRef.current) {
@@ -212,6 +268,7 @@ export default function App() {
     });
 
     engineRef.current = engine;
+    engine.setBackdrop('vanilla_normal');
     syncFromSlot(engine.model, engine.getCastSummaries(), engine.activeCharacterId || '');
     setActiveVMD(engine.activeVMD);
     refreshCachedLibrary();
@@ -224,7 +281,7 @@ export default function App() {
       engine.dispose();
       engineRef.current = null;
     };
-  }, [refreshCachedLibrary, refreshSavedModels, syncFromSlot, tryAutoApplySavedForSlot]);
+  }, [refreshCachedLibrary, refreshSavedModels, syncFromSlot, syncTimelineDOM, tryAutoApplySavedForSlot]);
 
   useEffect(() => {
     if (!isRecording) {
@@ -264,7 +321,10 @@ export default function App() {
           for (let idx = 0; idx < res.modelFiles.length; idx++) {
             const mf = res.modelFiles[idx];
             const mode = idx === 0 ? loadMode : 'add';
-            const loaded = engine.loadBinaryModel(mf.buffer, mf.name, mf.textures, mode, mf.cacheId);
+            const isVRM = /\.vrm$/i.test(mf.name);
+            const loaded = isVRM
+              ? await engine.loadVRMModelFile(mf.buffer, mf.name, mode, mf.cacheId)
+              : engine.loadBinaryModel(mf.buffer, mf.name, mf.textures, mode, mf.cacheId);
             await tryAutoApplySavedForSlot(loaded.id);
           }
           setActiveBuiltinModel('custom');
@@ -290,11 +350,23 @@ export default function App() {
           engine.isPlaying = true;
           setIsPlaying(true);
           setActiveVMD(primaryVMD);
-          setDuration(primaryVMD.duration);
+          syncTimelineDOM(0, primaryVMD.duration);
           if (primaryVMD.hasCamera) {
             engine.setCameraMode('vmd');
             setCameraMode('vmd');
           }
+        }
+
+        if (res.vpdFiles && res.vpdFiles.length > 0) {
+          const vpd = parseVPD(res.vpdFiles[0].buffer, res.vpdFiles[0].name);
+          if (res.vmdFiles.length === 0) {
+            engine.setVMDMotion(null);
+            engine.isPlaying = false;
+            setActiveVMD(null);
+            setIsPlaying(false);
+          }
+          engine.applyVPD(vpd);
+          syncFromSlot(engine.model, engine.getCastSummaries(), engine.activeCharacterId || '');
         }
 
         if (res.audioFiles.length > 0) {
@@ -316,62 +388,92 @@ export default function App() {
         setImportStatus(err instanceof Error ? err.message : 'Failed to parse MMD file.');
       }
     },
-    [audioMuted, importMode, refreshCachedLibrary, tryAutoApplySavedForSlot]
+    [audioMuted, importMode, refreshCachedLibrary, syncFromSlot, syncTimelineDOM, tryAutoApplySavedForSlot]
   );
 
-  const handleLoadCachedAsset = async (entry: CachedAssetEntry) => {
+  const activeCharIdRef = useRef(activeCharacterId);
+  activeCharIdRef.current = activeCharacterId;
+  const shaderSettingsRef = useRef(shaderSettings);
+  shaderSettingsRef.current = shaderSettings;
+  const backdropRef = useRef(backdrop);
+  backdropRef.current = backdrop;
+  const shaderIdRef = useRef(shaderId);
+  shaderIdRef.current = shaderId;
+  const jellyConfigRef = useRef(jellyConfig);
+  jellyConfigRef.current = jellyConfig;
+  const importModeRef = useRef(importMode);
+  importModeRef.current = importMode;
+  const exportQualityRef = useRef(exportQuality);
+  exportQualityRef.current = exportQuality;
+  const transparentSnapshotRef = useRef(transparentSnapshot);
+  transparentSnapshotRef.current = transparentSnapshot;
+  const isRecordingRef = useRef(isRecording);
+  isRecordingRef.current = isRecording;
+
+  const handleLoadCachedAsset = useCallback(
+    async (entry: CachedAssetEntry) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      const payload = await getCachedAsset(entry.id);
+      if (!payload) return;
+
+      const mode = importModeRef.current;
+      if (payload.kind === 'model') {
+        const texMap = await decodeTexturesFromCache(payload.textures || []);
+        const isVRM = /\.vrm$/i.test(payload.name);
+        const loaded = isVRM
+          ? await engine.loadVRMModelFile(payload.buffer, payload.name, mode, entry.id)
+          : engine.loadBinaryModel(payload.buffer, payload.name, texMap, mode, entry.id);
+        setActiveBuiltinModel('custom');
+        await tryAutoApplySavedForSlot(loaded.id);
+        setImportStatus(`${mode === 'add' ? 'Added' : 'Loaded'} cached model: ${payload.name}`);
+      } else if (payload.kind === 'motion') {
+        const vmd = parseVMD(payload.buffer, payload.name);
+        vmd.cacheId = entry.id;
+        engine.setVMDMotion(vmd);
+        engine.isPlaying = true;
+        setIsPlaying(true);
+        setActiveVMD(vmd);
+        syncTimelineDOM(0, vmd.duration);
+        setImportStatus(`Loaded cached motion: ${payload.name}`);
+      } else if (payload.kind === 'audio') {
+        const track = await audioSyncManager.loadAudioFile(payload.buffer, payload.name, payload.mimeType);
+        setAudioTrack(track);
+        setImportStatus(`Synced cached audio: ${payload.name}`);
+      }
+    },
+    [syncTimelineDOM, tryAutoApplySavedForSlot]
+  );
+
+  const handleDeleteCachedAsset = useCallback(
+    async (id: string) => {
+      await deleteCachedAsset(id);
+      await refreshCachedLibrary();
+    },
+    [refreshCachedLibrary]
+  );
+
+  const handleSaveModelChanges = useCallback(async () => {
     const engine = engineRef.current;
     if (!engine) return;
-    const payload = await getCachedAsset(entry.id);
-    if (!payload) return;
-
-    if (payload.kind === 'model') {
-      const texMap = await decodeTexturesFromCache(payload.textures || []);
-      const loaded = engine.loadBinaryModel(payload.buffer, payload.name, texMap, importMode, entry.id);
-      setActiveBuiltinModel('custom');
-      await tryAutoApplySavedForSlot(loaded.id);
-      setImportStatus(`${importMode === 'add' ? 'Added' : 'Loaded'} cached model: ${payload.name}`);
-    } else if (payload.kind === 'motion') {
-      const vmd = parseVMD(payload.buffer, payload.name);
-      vmd.cacheId = entry.id;
-      engine.setVMDMotion(vmd);
-      engine.isPlaying = true;
-      setIsPlaying(true);
-      setActiveVMD(vmd);
-      setDuration(vmd.duration);
-      setImportStatus(`Loaded cached motion: ${payload.name}`);
-    } else if (payload.kind === 'audio') {
-      const track = await audioSyncManager.loadAudioFile(payload.buffer, payload.name, payload.mimeType);
-      setAudioTrack(track);
-      setImportStatus(`Synced cached audio: ${payload.name}`);
-    }
-  };
-
-  const handleDeleteCachedAsset = async (id: string) => {
-    await deleteCachedAsset(id);
-    await refreshCachedLibrary();
-  };
-
-  const handleSaveModelChanges = async () => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const state = engine.exportCharacterSaveState(activeCharacterId);
+    const state = engine.exportCharacterSaveState(activeCharIdRef.current);
     if (!state) return;
-    state.backdrop = backdrop;
+    state.backdrop = backdropRef.current;
     await saveModelChanges(state);
     await refreshSavedModels();
     setSaveStatus(`Saved changes for ${state.modelName}`);
-  };
+  }, [refreshSavedModels]);
 
-  const handleExportPMX = () => {
+  const handleExportPMX = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
-    const state = engine.exportCharacterSaveState(activeCharacterId);
+    const state = engine.exportCharacterSaveState(activeCharIdRef.current);
     if (!state) return;
-    state.backdrop = backdrop;
-    state.shaderId = shaderId;
-    state.shaderParams = shaderSettings[shaderId];
-    state.jellyConfig = jellyConfig;
+    const curShaderId = shaderIdRef.current;
+    state.backdrop = backdropRef.current;
+    state.shaderId = curShaderId;
+    state.shaderParams = shaderSettingsRef.current[curShaderId];
+    state.jellyConfig = jellyConfigRef.current;
     const jsonStr = JSON.stringify(state, null, 2);
     const blob = new Blob([jsonStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -383,14 +485,14 @@ export default function App() {
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 4000);
     setSaveStatus(`Exported modified PMX model package for ${state.modelName}`);
-  };
+  }, []);
 
-  const handleApplySavedChanges = async (key: string) => {
+  const handleApplySavedChanges = useCallback(async (key: string) => {
     const engine = engineRef.current;
     if (!engine) return;
     const saved = await getSavedModelChanges(key);
     if (!saved) return;
-    engine.applySavedModelState(saved, activeCharacterId);
+    engine.applySavedModelState(saved, activeCharIdRef.current);
     if (saved.shaderId && saved.shaderId in DEFAULT_PER_SHADER_PARAMS) {
       const safeId = saved.shaderId;
       const mergedParams: ShaderParams = {
@@ -402,8 +504,13 @@ export default function App() {
       engine.setShader(safeId, mergedParams);
     }
     if (saved.backdrop) {
-      setBackdrop(saved.backdrop);
-      engine.setBackdrop(saved.backdrop);
+      const normalized = engine.normalizeBackdrop(saved.backdrop);
+      setBackdrop(normalized);
+      engine.setBackdrop(normalized, saved.stageNeonColor);
+    }
+    if (saved.stageNeonColor) {
+      setStageNeonColor(saved.stageNeonColor);
+      engine.setStageNeonColor(saved.stageNeonColor);
     }
     if (saved.jellyConfig) {
       const merged: JellyPhysicsConfig = {
@@ -415,99 +522,151 @@ export default function App() {
       engine.jellyConfig = merged;
     }
     setSaveStatus(`Applied saved preset: ${saved.modelName}`);
-  };
+  }, []);
 
-  const handleDeleteSavedChanges = async (key: string) => {
-    await deleteSavedModelChanges(key);
-    await refreshSavedModels();
-    setSaveStatus('Removed saved model preset.');
-  };
+  const handleDeleteSavedChanges = useCallback(
+    async (key: string) => {
+      await deleteSavedModelChanges(key);
+      await refreshSavedModels();
+      setSaveStatus('Removed saved model preset.');
+    },
+    [refreshSavedModels]
+  );
 
-  const handleTogglePlay = () => {
+  const handleTogglePlay = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.isPlaying = !engine.isPlaying;
     setIsPlaying(engine.isPlaying);
-  };
+  }, []);
 
-  const handleSeek = (t: number) => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    engine.currentTime = t;
-    setCurrentTime(t);
-  };
+  const handleSeek = useCallback(
+    (t: number) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.currentTime = t;
+      syncTimelineDOM(t, engine.activeVMD?.duration || 8.0);
+    },
+    [syncTimelineDOM]
+  );
 
-  const handleSpeedChange = (s: number) => {
+  const handleSpeedChange = useCallback((s: number) => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.playbackSpeed = s;
     setPlaybackSpeed(s);
-  };
+  }, []);
 
-  const handleCameraModeChange = (mode: CameraViewMode) => {
+  const handleCameraModeChange = useCallback((mode: CameraViewMode) => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.setCameraMode(mode);
     setCameraMode(mode);
-  };
+  }, []);
 
-  const handleToggleAutoOrbit360 = () => {
+  const handleToggleAutoOrbit360 = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
-    const next = !autoOrbit360;
-    engine.setAutoOrbit360(next);
-    setAutoOrbit360(next);
-    if (next && cameraMode === 'vmd') {
-      engine.setCameraMode(engine.freeViewMode);
-      setCameraMode(engine.freeViewMode);
-    }
-  };
+    setAutoOrbit360((prev) => {
+      const next = !prev;
+      engine.setAutoOrbit360(next);
+      if (next && engine.cameraMode === 'vmd') {
+        engine.setCameraMode(engine.freeViewMode);
+        setCameraMode(engine.freeViewMode);
+      }
+      return next;
+    });
+  }, []);
 
-  const handleSelectCameraPreset = (preset: CameraPreset) => {
+  const handleCameraStudioChange = useCallback((cfg: CameraStudioConfig) => {
+    setCameraStudio(cfg);
+    engineRef.current?.setCameraStudio(cfg);
+  }, []);
+
+  const handleSelectCameraPreset = useCallback((preset: CameraPreset) => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.setCameraPreset(preset);
     setCameraMode(engine.cameraMode);
-  };
+  }, []);
 
-  const handleJellyChange = (cfg: JellyPhysicsConfig) => {
+  const handleResetCamera = useCallback(() => {
+    engineRef.current?.resetCameraView();
+    setCameraMode(engineRef.current?.cameraMode || 'free360');
+  }, []);
+
+  const handleJellyChange = useCallback((cfg: JellyPhysicsConfig) => {
     setJellyConfig(cfg);
     if (engineRef.current) {
       engineRef.current.jellyConfig = cfg;
     }
-  };
+  }, []);
 
-  const handleSelectShader = (id: ShaderId) => {
-    const nextParams = shaderSettings[id] ?? DEFAULT_PER_SHADER_PARAMS[id];
+  const handleSelectShader = useCallback((id: ShaderId) => {
+    const nextParams = shaderSettingsRef.current[id] ?? DEFAULT_PER_SHADER_PARAMS[id];
     setShaderId(id);
     engineRef.current?.setShader(id, nextParams);
-  };
+  }, []);
 
-  const handleShaderChange = (id: ShaderId, params: ShaderParams) => {
+  const handleShaderChange = useCallback((id: ShaderId, params: ShaderParams) => {
     setShaderId(id);
     setShaderSettings((prev) => ({ ...prev, [id]: params }));
     engineRef.current?.setShader(id, params);
-  };
+    setTriLighting((prev) => ({
+      ...prev,
+      keyAzimuth: params.lightAzimuth,
+      rimIntensity: params.rimIntensity,
+    }));
+  }, []);
 
-  const handleResetShader = (id: ShaderId) => {
+  const handleResetShader = useCallback((id: ShaderId) => {
     const resetParams = { ...DEFAULT_PER_SHADER_PARAMS[id] };
     setShaderId(id);
     setShaderSettings((prev) => ({ ...prev, [id]: resetParams }));
     engineRef.current?.setShader(id, resetParams);
-  };
+  }, []);
 
-  const handleBackdropChange = (b: StageBackdrop) => {
+  const handleBackdropChange = useCallback((b: StageBackdrop) => {
     setBackdrop(b);
-    engineRef.current?.setBackdrop(b);
-  };
+    engineRef.current?.setBackdrop(b, stageNeonColor);
+  }, [stageNeonColor]);
 
-  const handleBoneOffsetChange = (boneName: string, offset: BonePoseOffset) => {
+  const handleStageNeonColorChange = useCallback((c: string) => {
+    setStageNeonColor(c);
+    engineRef.current?.setStageNeonColor(c);
+  }, []);
+
+  const handleToggleStageFloorFog = useCallback(() => {
+    setStageFloorFog((prev) => {
+      const next = !prev;
+      engineRef.current?.setStageFloorFog(next);
+      return next;
+    });
+  }, []);
+
+  const handleTriLightingChange = useCallback((cfg: TriLightingConfig) => {
+    setTriLighting(cfg);
+    engineRef.current?.setTriLighting(cfg);
+    setShaderSettings((prev) => {
+      const curId = shaderIdRef.current;
+      return {
+        ...prev,
+        [curId]: {
+          ...prev[curId],
+          lightAzimuth: cfg.keyAzimuth,
+          rimIntensity: cfg.rimIntensity,
+        },
+      };
+    });
+  }, []);
+
+  const handleBoneOffsetChange = useCallback((boneName: string, offset: BonePoseOffset) => {
     if (!boneName) return;
     setBoneOffsets((prev) => ({ ...prev, [boneName]: offset }));
     engineRef.current?.setBonePoseOffset(boneName, offset);
-  };
+  }, []);
 
-  const handleApplyPosePreset = (preset: 'idle' | 'model_pose' | 'hip_sway' | 't_pose') => {
+  const handleApplyPosePreset = useCallback((preset: 'idle' | 'model_pose' | 'hip_sway' | 't_pose') => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.setVMDMotion(null);
@@ -516,21 +675,63 @@ export default function App() {
     setIsPlaying(false);
     engine.applyPosePreset(preset);
     setBoneOffsets({});
-  };
+  }, []);
 
-  const handleResetPose = () => {
+  const handleResetPose = useCallback(() => {
     engineRef.current?.clearPoseOverrides();
     setBoneOffsets({});
-  };
+  }, []);
 
-  const handleTogglePart = (partId: string, visible: boolean) => {
+  const handleImportVPDPose = useCallback(
+    async (files: FileList | File[]) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      try {
+        const res = await processImportedFiles(files);
+        if (!res.vpdFiles || res.vpdFiles.length === 0) {
+          setSaveStatus('Please select a .VPD pose file.');
+          return;
+        }
+        const vpd = parseVPD(res.vpdFiles[0].buffer, res.vpdFiles[0].name);
+        engine.setVMDMotion(null);
+        engine.isPlaying = false;
+        setActiveVMD(null);
+        setIsPlaying(false);
+        const counts = engine.applyVPD(vpd);
+        syncFromSlot(engine.model, engine.getCastSummaries(), engine.activeCharacterId || '');
+        setSaveStatus(`Applied VPD pose (${counts.appliedBones} bones, ${counts.appliedMorphs} morphs)`);
+      } catch (err) {
+        setSaveStatus(err instanceof Error ? err.message : 'Failed to parse .VPD pose.');
+      }
+    },
+    [syncFromSlot]
+  );
+
+  const handleExportVPDPose = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const res = engine.exportVPD();
+    if (!res) return;
+    const blob = new Blob([res.content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = res.fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    setSaveStatus(`Exported pose snapshot: ${res.fileName}`);
+  }, []);
+
+  const handleTogglePart = useCallback((partId: string, visible: boolean) => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.setPartVisibility(partId, visible);
     setModelParts((prev) => prev.map((p) => (p.id === partId ? { ...p, visible } : p)));
-  };
+  }, []);
 
-  const handleTogglePartKeyword = (keyword: 'skirt' | 'shirt', visible: boolean) => {
+  const handleTogglePartKeyword = useCallback((keyword: 'skirt' | 'shirt', visible: boolean) => {
     const engine = engineRef.current;
     if (!engine) return;
     const matcher = keyword === 'skirt' ? isSkirtPartName : isShirtPartName;
@@ -540,44 +741,38 @@ export default function App() {
         engine.setPartVisibility(p.id, visible);
       }
     }
-    setModelParts((prev) =>
-      prev.map((p) => (matcher(p.rawName, p.name) ? { ...p, visible } : p))
-    );
-  };
+    setModelParts((prev) => prev.map((p) => (matcher(p.rawName, p.name) ? { ...p, visible } : p)));
+  }, []);
 
-  const handleRestoreAllParts = () => {
+  const handleRestoreAllParts = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
     engine.setAllPartsVisible(true);
     setModelParts((prev) => prev.map((p) => ({ ...p, visible: true })));
-  };
+  }, []);
 
-  const handleToggleRecording = () => {
+  const handleToggleRecording = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
 
-    if (isRecording) {
+    if (isRecordingRef.current) {
       stopRecordingRef.current?.();
       stopRecordingRef.current = null;
       setIsRecording(false);
       return;
     }
 
-    const qLabel =
-      exportQuality === 'mobile_720p_60'
-        ? '720p 60FPS'
-        : exportQuality === 'lite_30'
-        ? '30FPS Safe'
-        : 'Native 60FPS';
+    const q = exportQualityRef.current;
+    const qLabel = q === 'mobile_720p_60' ? '720p 60FPS' : q === 'lite_30' ? '30FPS Safe' : 'Native 60FPS';
     setExportStatus(`Recording ${qLabel} video + synced audio...`);
     setIsRecording(true);
     stopRecordingRef.current = engine.start60FPSRecording(
-      exportQuality,
+      q,
       (blob, ext) => {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `mmd-studio-${exportQuality}-${Date.now()}.${ext}`;
+        a.download = `mmd-studio-${q}-${Date.now()}.${ext}`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -589,12 +784,12 @@ export default function App() {
         setExportStatus(msg);
       }
     );
-  };
+  }, []);
 
-  const handleCapturePNG = () => {
+  const handleCapturePNG = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
-    const dataUrl = engine.capturePNG(transparentSnapshot);
+    const dataUrl = engine.capturePNG(transparentSnapshotRef.current);
     const a = document.createElement('a');
     a.href = dataUrl;
     a.download = `mmd-studio-render-${Date.now()}.png`;
@@ -602,9 +797,9 @@ export default function App() {
     a.click();
     document.body.removeChild(a);
     setExportStatus('Saved PNG snapshot to device.');
-  };
+  }, []);
 
-  const handleDownloadAPKBundle = async () => {
+  const handleDownloadAPKBundle = useCallback(async () => {
     setExportStatus('Compiling offline FreeWebToAPK HTML5 bundle...');
     try {
       const { fileCount } = await downloadFreeWebToAPKBundle();
@@ -612,9 +807,9 @@ export default function App() {
     } catch (err) {
       setExportStatus(err instanceof Error ? err.message : 'Failed to package FreeWebToAPK bundle.');
     }
-  };
+  }, []);
 
-  const handleDownloadSourceZip = async () => {
+  const handleDownloadSourceZip = useCallback(async () => {
     setExportStatus('Packaging WebFreeAPK-ready .zip + source/ folder...');
     try {
       const { fileCount } = await downloadFullSourceZip();
@@ -622,7 +817,161 @@ export default function App() {
     } catch {
       setExportStatus('Failed to package source zip.');
     }
-  };
+  }, []);
+
+  const handleTabChange = useCallback((tab: DockTab) => {
+    setActiveTab(tab);
+    setDockCollapsed(false);
+  }, []);
+
+  const handleToggleCollapse = useCallback(() => setDockCollapsed((c) => !c), []);
+
+  const handleToggleMute = useCallback(() => {
+    setAudioMuted((prev) => {
+      const next = !prev;
+      audioSyncManager.setMuted(next);
+      return next;
+    });
+  }, []);
+
+  const handleVolumeChange = useCallback((v: number) => {
+    setAudioVolume(v);
+    audioSyncManager.setVolume(v);
+  }, []);
+
+  const handleSelectCharacter = useCallback((id: string) => {
+    engineRef.current?.selectCharacter(id);
+  }, []);
+
+  const handleRemoveCharacter = useCallback((id: string) => {
+    engineRef.current?.removeCharacter(id);
+  }, []);
+
+  const handleAddBuiltinModel = useCallback(
+    async (v: 'aria_idol' | 'luna_cyber') => {
+      const loaded = engineRef.current?.loadBuiltinModel(v, 'add');
+      if (loaded) await tryAutoApplySavedForSlot(loaded.id);
+    },
+    [tryAutoApplySavedForSlot]
+  );
+
+  const handleUploadExtraModelFiles = useCallback(
+    (files: FileList | File[]) => handleUploadFiles(files, 'add'),
+    [handleUploadFiles]
+  );
+
+  const handleBodyProportionsChange = useCallback((p: BodyProportions) => {
+    if (activeCharIdRef.current) {
+      engineRef.current?.setBodyProportions(activeCharIdRef.current, p);
+    }
+  }, []);
+
+  const handleCharacterTransformChange = useCallback((posX: number, posZ: number, rotationY: number) => {
+    if (activeCharIdRef.current) {
+      engineRef.current?.setCharacterTransform(activeCharIdRef.current, posX, posZ, rotationY);
+    }
+  }, []);
+
+  const handleSelectBuiltinModel = useCallback(
+    async (v: 'aria_idol' | 'luna_cyber') => {
+      const loaded = engineRef.current?.loadBuiltinModel(v, importModeRef.current);
+      setActiveBuiltinModel(v);
+      if (loaded) await tryAutoApplySavedForSlot(loaded.id);
+    },
+    [tryAutoApplySavedForSlot]
+  );
+
+  const handleSelectBuiltinVMD = useCallback(
+    (preset: BuiltinMotionPreset) => {
+      const vmd = createBuiltinDanceVMD(preset);
+      engineRef.current?.setVMDMotion(vmd);
+      if (engineRef.current) engineRef.current.isPlaying = true;
+      setActiveVMD(vmd);
+      syncTimelineDOM(0, vmd.duration);
+      setIsPlaying(true);
+    },
+    [syncTimelineDOM]
+  );
+
+  const handleClearVMD = useCallback(() => {
+    engineRef.current?.setVMDMotion(null);
+    setActiveVMD(null);
+  }, []);
+
+  const handleUploadDefault = useCallback((files: FileList | File[]) => handleUploadFiles(files), [handleUploadFiles]);
+
+  const handleTriggerImpulse = useCallback((target: TapJiggleZone) => {
+    engineRef.current?.injectImpulseAll(target, 1.35);
+  }, []);
+
+  const handleToggleSkeleton = useCallback(() => {
+    setShowSkeleton((prev) => {
+      const next = !prev;
+      engineRef.current?.setShowSkeleton(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleEyeTracking = useCallback(() => {
+    setEyeTracking((prev) => {
+      const next = !prev;
+      engineRef.current?.setEyeTracking(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleAutoBlink = useCallback(() => {
+    setAutoBlink((prev) => {
+      const next = !prev;
+      engineRef.current?.setAutoBlink(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleClipMarkers = useCallback(() => {
+    setShowClipMarkers((prev) => {
+      const next = !prev;
+      engineRef.current?.setShowClipMarkers(next);
+      return next;
+    });
+  }, []);
+
+  const handleScanMotion = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setIsScanningMotion(true);
+    setMotionScanProgress(0);
+    engine.scanActiveMotionAsync(
+      (pct) => setMotionScanProgress(pct),
+      (report) => {
+        setMotionReport(report);
+        setIsScanningMotion(false);
+      }
+    );
+  }, []);
+
+  const handleInspectFrame = useCallback(() => {
+    const report = engineRef.current?.inspectCurrentFrame();
+    if (report) setMotionReport(report);
+  }, []);
+
+  const handleJumpToFrame = useCallback(
+    (frame: number) => {
+      engineRef.current?.jumpToMotionFrame(frame);
+      setIsPlaying(false);
+      if (engineRef.current) {
+        syncTimelineDOM(engineRef.current.currentTime, engineRef.current.activeVMD?.duration || 8.0);
+      }
+    },
+    [syncTimelineDOM]
+  );
+
+  const handleMorphChange = useCallback((name: string, val: number) => {
+    setMorphValues((prev) => ({ ...prev, [name]: val }));
+    engineRef.current?.setMorphWeight(name, val);
+  }, []);
+
+  const handleToggleTransparentSnapshot = useCallback(() => setTransparentSnapshot((t) => !t), []);
 
   const activeSaveKey = activeSummary?.saveKey || '';
   const hasSavedForActive = Boolean(activeSaveKey && savedModels.some((s) => s.key === activeSaveKey));
@@ -653,7 +1002,7 @@ export default function App() {
         <div className="fixed inset-0 z-40 bg-[#05070c]/15 border-2 border-dashed border-cyan-400 flex flex-col items-center justify-center pointer-events-none neon-ui">
           <FolderOpen className="w-12 h-12 neon-cyan mb-3" />
           <div className="font-display text-xl font-semibold neon-cyan">
-            Drop PMX / PMD, VMD Motion, Audio, or ZIP
+            Drop PMX / PMD / VRM, VMD Motion, VPD Pose, Audio, or ZIP
           </div>
           <div className="text-sm neon-ui opacity-85 mt-1">Instant offline loading with motion-aware jiggle physics</div>
         </div>
@@ -668,9 +1017,9 @@ export default function App() {
       )}
 
       {/* Compact Top Bar with 15% Opacity Dark & Neon Fonts */}
-      <header className="fixed top-0 left-0 right-0 z-20 h-12 px-3 sm:px-5 flex items-center justify-between gap-4 bg-[#05070c]/15 border-b border-cyan-400/20 pointer-events-auto neon-ui">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="font-display text-base font-semibold tracking-tight neon-cyan whitespace-nowrap shrink-0">
+      <header className="fixed top-0 left-0 right-0 z-20 h-12 px-2.5 sm:px-5 flex items-center justify-between gap-2 sm:gap-4 bg-[#05070c]/15 border-b border-cyan-400/20 pointer-events-auto neon-ui overflow-hidden">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <span className="font-display text-sm sm:text-base font-semibold tracking-tight neon-cyan whitespace-nowrap shrink-0">
             MMD Studio
           </span>
           <span ref={fpsTextRef} className="font-mono-tabular text-[11px] neon-pink whitespace-nowrap shrink-0">
@@ -692,21 +1041,39 @@ export default function App() {
           <span className="font-mono-tabular whitespace-nowrap opacity-85">{model?.vertexCount.toLocaleString() || 0} verts</span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink">
+          {!zenMode && (
+            <div className="flex items-center gap-1 bg-[#05070c]/30 border border-cyan-400/30 rounded-lg px-1.5 sm:px-2 py-0.5 min-h-[34px] min-w-0">
+              <span className="text-[11px] text-cyan-300/80 font-medium hidden md:inline">Stage:</span>
+              <select
+                value={backdrop}
+                onChange={(e) => handleBackdropChange(e.target.value as StageBackdrop)}
+                className="bg-transparent text-[11px] sm:text-xs font-semibold text-cyan-200 outline-none cursor-pointer max-w-[116px] sm:max-w-[165px] truncate"
+                title="Quick 3D Stage Changer"
+              >
+                {STAGE_PRESETS.map((stage) => (
+                  <option key={stage.id} value={stage.id} className="bg-[#0b0d14] text-white">
+                    {stage.icon} {stage.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {!zenMode && (
             <button
               onClick={() => {
                 setActiveTab('import');
                 setDockCollapsed(false);
               }}
-              className="min-h-[34px] px-3 rounded-lg bg-[#05070c]/15 hover:bg-cyan-500/15 border border-cyan-400/30 text-xs font-medium neon-ui whitespace-nowrap"
+              className="min-h-[34px] px-2.5 sm:px-3 rounded-lg bg-[#05070c]/15 hover:bg-cyan-500/15 border border-cyan-400/30 text-xs font-medium neon-ui whitespace-nowrap shrink-0"
             >
               Import
             </button>
           )}
           <button
             onClick={() => setZenMode((z) => !z)}
-            className="min-h-[34px] px-3 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-xs font-medium neon-cyan flex items-center gap-1.5 whitespace-nowrap"
+            className="min-h-[34px] px-2.5 sm:px-3 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-xs font-medium neon-cyan flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             {zenMode ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
             <span>{zenMode ? 'Show UI' : 'Zen'}</span>
@@ -720,16 +1087,16 @@ export default function App() {
       {!zenMode && (
         <StudioDock
           activeTab={activeTab}
-          onTabChange={(tab) => {
-            setActiveTab(tab);
-            setDockCollapsed(false);
-          }}
+          onTabChange={handleTabChange}
           collapsed={dockCollapsed}
-          onToggleCollapse={() => setDockCollapsed((c) => !c)}
+          onToggleCollapse={handleToggleCollapse}
           isPlaying={isPlaying}
           onTogglePlay={handleTogglePlay}
-          currentTime={currentTime}
-          duration={duration}
+          timeTextRef={timeTextRef}
+          durationTextRef={durationTextRef}
+          timeRangeRef={timeRangeRef}
+          initialTime={engineRef.current?.currentTime ?? 0}
+          initialDuration={activeVMD?.duration ?? 8}
           onSeek={handleSeek}
           playbackSpeed={playbackSpeed}
           onSpeedChange={handleSpeedChange}
@@ -738,75 +1105,38 @@ export default function App() {
           onCameraModeChange={handleCameraModeChange}
           autoOrbit360={autoOrbit360}
           onToggleAutoOrbit360={handleToggleAutoOrbit360}
+          cameraStudio={cameraStudio}
+          onCameraStudioChange={handleCameraStudioChange}
           onSelectCameraPreset={handleSelectCameraPreset}
-          onResetCamera={() => {
-            engineRef.current?.resetCameraView();
-            setCameraMode(engineRef.current?.cameraMode || 'free360');
-          }}
+          onResetCamera={handleResetCamera}
           audioTrack={audioTrack}
           audioMuted={audioMuted}
-          onToggleMute={() => {
-            const next = !audioMuted;
-            setAudioMuted(next);
-            audioSyncManager.setMuted(next);
-          }}
+          onToggleMute={handleToggleMute}
           audioVolume={audioVolume}
-          onVolumeChange={(v) => {
-            setAudioVolume(v);
-            audioSyncManager.setVolume(v);
-          }}
+          onVolumeChange={handleVolumeChange}
           model={model}
           cast={cast}
           activeCharacterId={activeCharacterId}
-          onSelectCharacter={(id) => {
-            engineRef.current?.selectCharacter(id);
-          }}
-          onRemoveCharacter={(id) => {
-            engineRef.current?.removeCharacter(id);
-          }}
+          onSelectCharacter={handleSelectCharacter}
+          onRemoveCharacter={handleRemoveCharacter}
           importMode={importMode}
           onImportModeChange={setImportMode}
-          onAddBuiltinModel={async (v) => {
-            const loaded = engineRef.current?.loadBuiltinModel(v, 'add');
-            if (loaded) await tryAutoApplySavedForSlot(loaded.id);
-          }}
-          onUploadExtraModelFiles={(files) => handleUploadFiles(files, 'add')}
+          onAddBuiltinModel={handleAddBuiltinModel}
+          onUploadExtraModelFiles={handleUploadExtraModelFiles}
           bodyProportions={activeBodyProportions}
-          onBodyProportionsChange={(p) => {
-            if (activeCharacterId) {
-              engineRef.current?.setBodyProportions(activeCharacterId, p);
-            }
-          }}
+          onBodyProportionsChange={handleBodyProportionsChange}
           characterTransform={activeCharacterTransform}
-          onCharacterTransformChange={(posX, posZ, rotationY) => {
-            if (activeCharacterId) {
-              engineRef.current?.setCharacterTransform(activeCharacterId, posX, posZ, rotationY);
-            }
-          }}
+          onCharacterTransformChange={handleCharacterTransformChange}
           parts={modelParts}
           onTogglePart={handleTogglePart}
           onTogglePartKeyword={handleTogglePartKeyword}
           onRestoreAllParts={handleRestoreAllParts}
           activeBuiltinModel={activeBuiltinModel}
-          onSelectBuiltinModel={async (v) => {
-            const loaded = engineRef.current?.loadBuiltinModel(v, importMode);
-            setActiveBuiltinModel(v);
-            if (loaded) await tryAutoApplySavedForSlot(loaded.id);
-          }}
+          onSelectBuiltinModel={handleSelectBuiltinModel}
           activeVMD={activeVMD}
-          onSelectBuiltinVMD={(preset) => {
-            const vmd = createBuiltinDanceVMD(preset);
-            engineRef.current?.setVMDMotion(vmd);
-            if (engineRef.current) engineRef.current.isPlaying = true;
-            setActiveVMD(vmd);
-            setDuration(vmd.duration);
-            setIsPlaying(true);
-          }}
-          onClearVMD={() => {
-            engineRef.current?.setVMDMotion(null);
-            setActiveVMD(null);
-          }}
-          onUploadFiles={(files) => handleUploadFiles(files)}
+          onSelectBuiltinVMD={handleSelectBuiltinVMD}
+          onClearVMD={handleClearVMD}
+          onUploadFiles={handleUploadDefault}
           importStatus={importStatus}
           cachedAssets={cachedAssets}
           onLoadCachedAsset={handleLoadCachedAsset}
@@ -819,9 +1149,17 @@ export default function App() {
           onApplySavedChanges={handleApplySavedChanges}
           onDeleteSavedChanges={handleDeleteSavedChanges}
           onExportPMX={handleExportPMX}
+          showClipMarkers={showClipMarkers}
+          isScanningMotion={isScanningMotion}
+          motionScanProgress={motionScanProgress}
+          motionReport={motionReport}
+          onToggleClipMarkers={handleToggleClipMarkers}
+          onScanMotion={handleScanMotion}
+          onInspectFrame={handleInspectFrame}
+          onJumpToFrame={handleJumpToFrame}
           jellyConfig={jellyConfig}
           onJellyChange={handleJellyChange}
-          onTriggerImpulse={(target: TapJiggleZone) => engineRef.current?.injectImpulseAll(target, 1.35)}
+          onTriggerImpulse={handleTriggerImpulse}
           shaderId={shaderId}
           shaderParams={shaderSettings[shaderId]}
           onSelectShader={handleSelectShader}
@@ -829,30 +1167,35 @@ export default function App() {
           onResetShader={handleResetShader}
           backdrop={backdrop}
           onBackdropChange={handleBackdropChange}
+          stageNeonColor={stageNeonColor}
+          onStageNeonColorChange={handleStageNeonColorChange}
+          stageFloorFog={stageFloorFog}
+          onToggleStageFloorFog={handleToggleStageFloorFog}
+          triLighting={triLighting}
+          onTriLightingChange={handleTriLightingChange}
           showSkeleton={showSkeleton}
-          onToggleSkeleton={() => {
-            const next = !showSkeleton;
-            setShowSkeleton(next);
-            engineRef.current?.setShowSkeleton(next);
-          }}
+          onToggleSkeleton={handleToggleSkeleton}
+          eyeTracking={eyeTracking}
+          onToggleEyeTracking={handleToggleEyeTracking}
+          autoBlink={autoBlink}
+          onToggleAutoBlink={handleToggleAutoBlink}
           selectedBone={selectedBone}
           onSelectBone={setSelectedBone}
-          boneOffset={boneOffsets[selectedBone] || { rx: 0, ry: 0, rz: 0 }}
+          boneOffset={boneOffsets[selectedBone] || EMPTY_BONE_OFFSET}
           onBoneOffsetChange={handleBoneOffsetChange}
           onApplyPosePreset={handleApplyPosePreset}
           onResetPose={handleResetPose}
+          onImportVPDPose={handleImportVPDPose}
+          onExportVPDPose={handleExportVPDPose}
           morphValues={morphValues}
-          onMorphChange={(name, val) => {
-            setMorphValues((prev) => ({ ...prev, [name]: val }));
-            engineRef.current?.setMorphWeight(name, val);
-          }}
+          onMorphChange={handleMorphChange}
           exportQuality={exportQuality}
           onExportQualityChange={setExportQuality}
           isRecording={isRecording}
           recordingSeconds={recordingSeconds}
           onToggleRecording={handleToggleRecording}
           transparentSnapshot={transparentSnapshot}
-          onToggleTransparentSnapshot={() => setTransparentSnapshot((t) => !t)}
+          onToggleTransparentSnapshot={handleToggleTransparentSnapshot}
           onCapturePNG={handleCapturePNG}
           onDownloadAPKBundle={handleDownloadAPKBundle}
           onDownloadSourceZip={handleDownloadSourceZip}

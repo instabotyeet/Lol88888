@@ -30,6 +30,11 @@ export interface ShaderParams {
   dlssSharpness: number;      // 0.0 to 1.5 micro-detail clarity
   dlssClarity: number;        // 0.0 to 1.5 local contrast & crispness
   dlssSkinGlow: number;       // 0.0 to 1.5 subtle SSS & polish
+  // Flattice Stylized 2D Flattening & Projection settings
+  flatticeEnabled: boolean;
+  flatticeStrength: number;   // 0.0 to 1.5 (2D flattening towards camera)
+  flatticeFalloff: number;    // 0.1 to 2.0 (falloff gradient from center)
+  floorPattern?: 'grid' | 'hearts' | 'stars';
 }
 
 export type PhysicsEngineMode = 'classic' | 'experiment_v2' | 'zzz_impact';
@@ -77,6 +82,9 @@ export interface JellyPhysicsConfig {
   // Physics 2: Jiggle Experiment settings
   jellySoftness?: number;        // legacy shared softness
   centrifugalWhip: number;       // 0.0 to 2.5 (rotational dance spin & pelvic whip snap)
+  windStrength?: number;         // 0.0 to 2.5 (stage breeze / fan flutter)
+  windDirection?: number;        // 0 to 360 degrees
+  clothFlutter?: number;         // 0.0 to 2.0 (hybrid cloth ripple & skirt/hair wind turbulence)
   parts: JigglePartToggles;      // Per-body-part jiggle Add/Remove toggles
 }
 
@@ -91,8 +99,10 @@ export interface BonePoseOffset {
 export interface PMXIKLink {
   index: number;
   enabled?: boolean;
+  limitation?: THREE.Vector3;
   rotationMin?: THREE.Vector3;
   rotationMax?: THREE.Vector3;
+  restQuat?: THREE.Quaternion;
 }
 
 export interface PMXIKData {
@@ -109,6 +119,8 @@ export interface PMXGrantData {
   ratio: number;
   grantRotation: boolean;
   grantTranslation: boolean;
+  localGrant?: boolean;
+  layer?: number;
 }
 
 export interface ModelPartInfo {
@@ -154,6 +166,7 @@ export interface SavedModelState {
   shaderId?: ShaderId;
   shaderParams?: ShaderParams;
   backdrop?: StageBackdrop;
+  stageNeonColor?: string;
   jellyConfig?: JellyPhysicsConfig;
   savedAt: number;
 }
@@ -161,7 +174,7 @@ export interface SavedModelState {
 export interface SceneCharacterSummary {
   id: string;
   name: string;
-  source: 'builtin' | 'pmx' | 'pmd';
+  source: 'builtin' | 'pmx' | 'pmd' | 'vrm';
   saveKey: string;
   posX: number;
   posZ: number;
@@ -174,7 +187,7 @@ export type BuiltinMotionPreset = 'model_walk' | 'twerk';
 export interface LoadedMMDModel {
   id: string;
   name: string;
-  source: 'builtin' | 'pmx' | 'pmd';
+  source: 'builtin' | 'pmx' | 'pmd' | 'vrm';
   builtinVariant?: 'aria_idol' | 'luna_cyber';
   cacheId?: string;
   root: THREE.Group;
@@ -238,6 +251,7 @@ export interface ParsedVMD {
   boneFrames: Map<string, VMDBoneKeyframe[]>;
   morphFrames: Map<string, VMDMorphKeyframe[]>;
   cameraFrames: VMDCameraKeyframe[];
+  ikEnableFrames?: Map<string, { frame: number; enabled: boolean }[]>;
   hasCamera: boolean;
   hasFootIKMotion: boolean;
 }
@@ -258,10 +272,143 @@ export interface CachedAssetEntry {
   createdAt: number;
 }
 
-export type DockTab = 'import' | 'physics' | 'shaders' | 'editor' | 'export';
+export type DockTab = 'import' | 'motion' | 'physics' | 'shaders' | 'editor' | 'export';
 
-export type StageBackdrop = 'obsidian' | 'studio_grid' | 'midnight_cyclorama' | 'transparent_dark';
+export type ClippingIssueCategory =
+  | 'arm_vs_chest'
+  | 'arm_vs_torso'
+  | 'hand_vs_hip'
+  | 'skirt_vs_thigh'
+  | 'thigh_vs_thigh'
+  | 'hair_vs_body'
+  | 'ik_hyperextend'
+  | 'joint_spike';
+
+export type ClippingSeverity = 'high' | 'medium' | 'low';
+
+export interface ClippingIssue {
+  id: string;
+  category: ClippingIssueCategory;
+  severity: ClippingSeverity;
+  title: string;
+  detail: string;
+  boneA: string;
+  boneB: string;
+  worstFrame: number;
+  worstTimeSec: number;
+  penetrationCm: number;
+  occurrenceCount: number;
+  sampleFrames: number[];
+  worldPoint: [number, number, number];
+  boneSnapshot: Record<string, { rxDeg: number; ryDeg: number; rzDeg: number }>;
+}
+
+export interface MotionAnalysisReport {
+  generatedAt: string;
+  modelName: string;
+  modelSource: string;
+  modelHeightM: number;
+  proportions: BodyProportions;
+  boneCount: number;
+  ikCount: number;
+  grantCount: number;
+  vmdName: string;
+  durationSec: number;
+  totalFrames: number;
+  sampledFrames: number;
+  scanMs: number;
+  hasFootIKMotion: boolean;
+  unmappedVMDBones: string[];
+  issues: ClippingIssue[];
+  aiSummaryText: string;
+}
+
+export type StageBackdrop =
+  | 'vanilla_normal'
+  | 'sakura_dream'
+  | 'butterfly_fairy'
+  | 'crystal_prism'
+  | 'nothing_at_all'
+  | 'neon_light'
+  | 'obsidian'
+  | 'studio_grid'
+  | 'midnight_cyclorama'
+  | 'idol_concert'
+  | 'cyberpunk_arena'
+  | 'sakura_shrine'
+  | 'transparent_dark';
+
+export type StageParticleMode = 'sakura' | 'neon_embers' | 'confetti' | 'none';
+
+export interface StageEnvironmentSettings {
+  backdrop: StageBackdrop;
+  neonColor?: string;
+  particles: StageParticleMode;
+  audioReactiveLights: boolean;
+  floorMirror: boolean;
+  windStrength: number;
+  windDirection: number;
+  autoDirectorCamera: boolean;
+}
+
+export interface GazeAndExpressionSettings {
+  eyeTracking: boolean;
+  autoBlink: boolean;
+  spontaneousSmile: boolean;
+  manualSmileWeight: number;
+  manualWink: boolean;
+  manualBlush: number;
+}
 
 export type CameraViewMode = 'free360' | 'vmd';
 
 export type CameraPreset = 'front' | 'back' | 'left' | 'right' | 'top' | 'under';
+
+export type CameraFollowTarget = 'off' | 'body' | 'chest' | 'head' | 'hips';
+
+export type CameraShakePreset =
+  | 'off'
+  | 'subtle_breathing'
+  | 'concert_sway'
+  | 'bass_beat'
+  | 'handheld_chase';
+
+export interface CameraStudioConfig {
+  alwaysCenter: boolean;
+  followTarget: CameraFollowTarget;
+  shakePreset: CameraShakePreset;
+  shakeIntensity: number;
+}
+
+export type TriLightingPreset =
+  | 'studio_neutral'
+  | 'warm_idol'
+  | 'cyber_neon'
+  | 'sunset_gold'
+  | 'custom';
+
+export interface TriLightingConfig {
+  preset: TriLightingPreset;
+  keyColor: string;
+  keyIntensity: number;
+  keyAzimuth: number;
+  keyElevation: number;
+  fillColor: string;
+  fillIntensity: number;
+  rimColor: string;
+  rimIntensity: number;
+}
+
+export interface ParsedVPD {
+  name: string;
+  modelName: string;
+  bonePoses: {
+    boneName: string;
+    position: [number, number, number];
+    quaternion: [number, number, number, number];
+  }[];
+  morphs: {
+    morphName: string;
+    weight: number;
+  }[];
+}

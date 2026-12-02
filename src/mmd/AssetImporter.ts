@@ -7,6 +7,7 @@ export interface ImportedBundleResult {
   modelFile?: { name: string; buffer: ArrayBuffer; textures: Map<string, THREE.Texture>; cacheId: string };
   modelFiles: { name: string; buffer: ArrayBuffer; textures: Map<string, THREE.Texture>; cacheId: string }[];
   vmdFiles: { name: string; buffer: ArrayBuffer; cacheId: string }[];
+  vpdFiles: { name: string; buffer: ArrayBuffer }[];
   audioFiles: { name: string; buffer: ArrayBuffer; mimeType: string; cacheId: string }[];
   summary: string;
 }
@@ -127,6 +128,7 @@ export async function processImportedFiles(fileList: FileList | File[]): Promise
   const rawImages: { path: string; buffer: ArrayBuffer; mimeType: string }[] = [];
   const rawModels: { name: string; buffer: ArrayBuffer }[] = [];
   const rawVmds: { name: string; buffer: ArrayBuffer }[] = [];
+  const rawVpds: { name: string; buffer: ArrayBuffer }[] = [];
   const rawAudios: { name: string; buffer: ArrayBuffer; mimeType: string }[] = [];
 
   for (const file of files) {
@@ -137,10 +139,12 @@ export async function processImportedFiles(fileList: FileList | File[]): Promise
       const entries = Object.values(zip.files).filter((entry) => !entry.dir);
       for (const entry of entries) {
         const eExt = extOf(entry.name);
-        if (eExt === 'pmx' || eExt === 'pmd') {
+        if (eExt === 'pmx' || eExt === 'pmd' || eExt === 'vrm') {
           rawModels.push({ name: entry.name.split('/').pop() || entry.name, buffer: await entry.async('arraybuffer') });
         } else if (eExt === 'vmd') {
           rawVmds.push({ name: entry.name.split('/').pop() || entry.name, buffer: await entry.async('arraybuffer') });
+        } else if (eExt === 'vpd') {
+          rawVpds.push({ name: entry.name.split('/').pop() || entry.name, buffer: await entry.async('arraybuffer') });
         } else if (IMAGE_EXTS.has(eExt)) {
           rawImages.push({
             path: entry.name.replace(/\\/g, '/').toLowerCase(),
@@ -155,10 +159,12 @@ export async function processImportedFiles(fileList: FileList | File[]): Promise
           });
         }
       }
-    } else if (ext === 'pmx' || ext === 'pmd') {
+    } else if (ext === 'pmx' || ext === 'pmd' || ext === 'vrm') {
       rawModels.push({ name: file.name, buffer: await file.arrayBuffer() });
     } else if (ext === 'vmd') {
       rawVmds.push({ name: file.name, buffer: await file.arrayBuffer() });
+    } else if (ext === 'vpd') {
+      rawVpds.push({ name: file.name, buffer: await file.arrayBuffer() });
     } else if (IMAGE_EXTS.has(ext)) {
       const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
       rawImages.push({
@@ -228,14 +234,16 @@ export async function processImportedFiles(fileList: FileList | File[]): Promise
     summaryParts.push(`Model: ${modelFiles.map((m) => m.name).join(', ')} (${textures.size} tex)`);
   }
   if (vmdFiles.length > 0) summaryParts.push(`Motion: ${vmdFiles.map((v) => v.name).join(', ')}`);
+  if (rawVpds.length > 0) summaryParts.push(`Pose: ${rawVpds.map((p) => p.name).join(', ')}`);
   if (audioFiles.length > 0) summaryParts.push(`Audio: ${audioFiles.map((a) => a.name).join(', ')}`);
 
   return {
     modelFile,
     modelFiles,
     vmdFiles,
+    vpdFiles: rawVpds,
     audioFiles,
-    summary: summaryParts.length > 0 ? summaryParts.join(' · ') : 'No supported PMX/PMD, VMD, or audio files detected.',
+    summary: summaryParts.length > 0 ? summaryParts.join(' · ') : 'No supported PMX/PMD/VRM, VMD/VPD, or audio files detected.',
   };
 }
 
